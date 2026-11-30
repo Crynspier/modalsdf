@@ -2,6 +2,8 @@
 
 **Sub-20 KB, zero-dependency procedural modal audio engine directly from 2D & 3D Signed Distance Fields (SDFs).**
 
+**[Live Interactive 3D Audio & Chladni Demo](https://crynspier.github.io/modalsdf/)**
+
 Instead of shipping megabytes of static `.wav` samples, pass the exact same mathematical SDF $f(x, y, z) \le 0$ used for rendering. `ModalSDF` extracts the object's lowest vibrational eigenmodes via a matrix-free sparse stencil + preconditioned LOBPCG eigensolver and synthesizes realistic **strike-position-dependent ringing and surface scraping** in real time.
 
 ## Highlights
