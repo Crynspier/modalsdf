@@ -1,0 +1,49 @@
+name: ModalSDF CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  c99-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Run C99 Acoustic Tests
+        run: |
+          mkdir -p tests/out build
+          cc -std=c99 -Wall -Wextra -Werror -O3 tests/test_modalsdf.c -lm -o build/test_modalsdf
+          ./build/test_modalsdf
+
+  wasm-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build Sub-20 KB no_std Wasm
+        run: |
+          cd wasm
+          cargo build --release --target wasm32-unknown-unknown
+          SIZE=$(stat -c%s target/wasm32-unknown-unknown/release/modalsdf_wasm.wasm)
+          echo "ModalSDF Wasm size: $SIZE bytes"
+          test "$SIZE" -lt 20480
+      - name: Verify Wasm Synthesis in Node
+        run: |
+          node -e "
+            const fs = require('fs');
+            const bytes = fs.readFileSync('wasm/target/wasm32-unknown-unknown/release/modalsdf_wasm.wasm');
+            WebAssembly.instantiate(bytes).then(({instance}) => {
+              const e = instance.exports;
+              const cells = e.msdf_build_scene(0, 0, 0.0, 14, 14, 0.65);
+              e.msdf_set_material(0, 1.0, 48000.0);
+              e.msdf_strike(0.7, -0.55, 0.0, 1.0);
+              const pcm = new Float32Array(e.memory.buffer, e.msdf_render(1024), 1024);
+              let peak = 0;
+              for (let i = 0; i < 1024; i++) peak = Math.max(peak, Math.abs(pcm[i]));
+              if (cells < 100 || peak < 0.05 || !Number.isFinite(peak)) process.exit(1);
+              console.log('ModalSDF Wasm OK:', { cells, peak });
+            });
+          "
