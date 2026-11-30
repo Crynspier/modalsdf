@@ -9,7 +9,7 @@ Instead of shipping megabytes of static `.wav` samples, pass the exact same math
 ## Highlights
 
 - **Single-header C99 (`include/modalsdf.h`)**: Zero external dependencies, zero heap allocations (caller-provided scratch arena).
-- **15.35 KB `no_std` WebAssembly binary (`demo/modalsdf.wasm`)**: Contains the full 3D voxelizer, connected-component BFS, matrix-free Neumann/biharmonic stiffness operator, preconditioned LOBPCG eigensolver, damped resonator bank, scrape exciter, and 3D Chladni volume packer.
+- **15.35 KB `no_std` WebAssembly binary (`demo/modalsdf.wasm`) & AudioWorklet (`wasm/worklet.js`)**: Contains the full 3D voxelizer, connected-component BFS, matrix-free Neumann/biharmonic stiffness operator, preconditioned LOBPCG eigensolver, damped resonator bank, scrape exciter, and 3D Chladni volume packer, plus a standalone WebAudio `AudioWorkletProcessor` (`"modalsdf-processor"`).
 - **Matrix-free biharmonic shell physics**: Blends scalar Neumann Laplacian $L$ with bending-stiff thin-shell stiffness $K = (1-\gamma)L + \gamma h^2 L^2$ for realistic metallic bell, crystal glass, ceramic, steel, and hardwood partials—without tetrahedral meshing or dense matrices.
 - **Interactive WebGL2 + WebAudio playground (`demo/index.html`)**: Morph live between 5 raymarched 3D SDF shapes, click anywhere on the surface to strike it, drag to scrape it, and toggle animated **3D Chladni nodal mode overlays**.
 
@@ -57,13 +57,16 @@ int main(void) {
 
 ## Build & Verify
 
-```bash
-# Run C99 analytical & 3D bell/tuning-fork verification suite
-cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure
+Prerequisites: CMake 3.16+ and a C99 compiler (link `-lm` on POSIX when compiling `include/modalsdf.h` directly); Rust with `rustup target add wasm32-unknown-unknown` and Python 3 for the Wasm and demo bundle.
 
-# Build sub-20 KB Wasm & bundle standalone WebGL2 + WebAudio demo
-cd wasm && cargo build --release --target wasm32-unknown-unknown
-cd .. && python tools/build_demo.py
+```bash
+# Run C99 analytical & 3D bell/tuning-fork verification suite (add -G Ninja if installed)
+cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure
+
+# Build sub-20 KB Wasm, update demo/modalsdf.wasm, and bundle standalone WebGL2 + WebAudio demo
+cd wasm && cargo build --release --target wasm32-unknown-unknown && cd ..
+cp wasm/target/wasm32-unknown-unknown/release/modalsdf_wasm.wasm demo/modalsdf.wasm
+python tools/build_demo.py
 ```
 
 ## License
