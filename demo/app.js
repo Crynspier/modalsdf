@@ -402,7 +402,7 @@ async function ensureAudioWorklet() {
   if (!wasmBytes) return;
   if (!audioCtx) {
     const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC || !AC.prototype.audioWorklet) {
+    if (!AC?.prototype.audioWorklet) {
       document.getElementById("audio-badge").textContent = "AUDIO: WORKLET UNSUPPORTED";
       return;
     }
