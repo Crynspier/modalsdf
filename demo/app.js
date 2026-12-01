@@ -417,19 +417,29 @@ function sendBuildToEngine() {
   updateModeSelectionUI();
 }
 
+function getOrCreateAudioContext() {
+  if (audioCtx) return audioCtx;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC || typeof AudioWorkletNode !== "function") {
+    document.getElementById("audio-badge").textContent = "AUDIO: WORKLET UNSUPPORTED";
+    return null;
+  }
+  const ctx = new AC();
+  if (!ctx.audioWorklet || typeof ctx.audioWorklet.addModule !== "function") {
+    document.getElementById("audio-badge").textContent = "AUDIO: WORKLET UNSUPPORTED";
+    return null;
+  }
+  audioCtx = ctx;
+  audioCtx.addEventListener("statechange", updateAudioBadge);
+  return audioCtx;
+}
+
 // Call synchronously at the top of any user gesture so browser autoplay policies always unlock AudioContext.
 function unlockAudioSync() {
-  if (!audioCtx) {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC?.prototype.audioWorklet) {
-      document.getElementById("audio-badge").textContent = "AUDIO: WORKLET UNSUPPORTED";
-      return;
-    }
-    audioCtx = new AC();
-    audioCtx.addEventListener("statechange", updateAudioBadge);
-  }
-  if (audioCtx.state === "suspended") {
-    audioCtx.resume().catch((err) => {
+  const ctx = getOrCreateAudioContext();
+  if (!ctx) return;
+  if (ctx.state === "suspended") {
+    ctx.resume().catch((err) => {
       console.debug("AudioContext resume awaiting gesture:", err);
     });
   }
@@ -438,21 +448,14 @@ function unlockAudioSync() {
 
 function ensureAudioWorklet() {
   if (!wasmBytes) return Promise.resolve(false);
-  if (!audioCtx) {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC?.prototype.audioWorklet) {
-      document.getElementById("audio-badge").textContent = "AUDIO: WORKLET UNSUPPORTED";
-      return Promise.resolve(false);
-    }
-    audioCtx = new AC();
-    audioCtx.addEventListener("statechange", updateAudioBadge);
-  }
+  const ctx = getOrCreateAudioContext();
+  if (!ctx) return Promise.resolve(false);
   if (!audioInitPromise) {
     updateAudioBadge();
     audioInitPromise = (async () => {
       try {
-        await audioCtx.audioWorklet.addModule("worklet.js");
-        workletNode = new AudioWorkletNode(audioCtx, "modalsdf-processor", {
+        await ctx.audioWorklet.addModule("worklet.js");
+        workletNode = new AudioWorkletNode(ctx, "modalsdf-processor", {
           numberOfInputs: 0,
           numberOfOutputs: 1,
           outputChannelCount: [2],
@@ -487,7 +490,7 @@ function ensureAudioWorklet() {
             showFallback(`AudioWorklet Wasm error: ${d.message}`);
           }
         };
-        workletNode.connect(audioCtx.destination);
+        workletNode.connect(ctx.destination);
         // Queued inside worklet.js until Wasm instantiation completes, then runs immediately.
         workletNode.port.postMessage(buildPayload());
         return true;
@@ -529,14 +532,14 @@ function setCanvasCursor(kind) {
 }
 
 // Suppress native browser right-click menu on canvas and during/after right-drag orbit
-let suppressNextContextMenu = false;
+let suppressContextMenuUntil = 0;
 canvas.addEventListener("contextmenu", (e) => {
   e.preventDefault();
 });
 window.addEventListener("contextmenu", (e) => {
-  if (pointerRole === "orbit" || suppressNextContextMenu) {
+  if (pointerRole === "orbit" || performance.now() < suppressContextMenuUntil) {
     e.preventDefault();
-    suppressNextContextMenu = false;
+    suppressContextMenuUntil = 0;
   }
 });
 
@@ -561,11 +564,15 @@ canvas.addEventListener("pointerdown", async (e) => {
   lastX = e.clientX;
   lastY = e.clientY;
   downHit = null;
-  canvas.setPointerCapture(e.pointerId);
+  try {
+    canvas.setPointerCapture(e.pointerId);
+  } catch (err) {
+    console.debug("Pointer capture skipped:", err);
+  }
 
   // Right-click (2) or Middle-click (1) ALWAYS orbits immediately without popping context menu
   if (e.button === 2 || e.button === 1) {
-    if (e.button === 2) suppressNextContextMenu = true;
+    if (e.button === 2) suppressContextMenuUntil = performance.now() + 250;
     pointerRole = "orbit";
     setCanvasCursor("orbit");
     return;
@@ -659,15 +666,14 @@ function releasePointer(e, shouldStrike) {
   if (canvas.hasPointerCapture(e.pointerId)) {
     canvas.releasePointerCapture(e.pointerId);
   }
+  const wasOrbit = pointerRole === "orbit";
   const hitToStrike = shouldStrike && pointerRole === "pending-strike" ? downHit : null;
   activePointer = null;
   pointerRole = null;
   downHit = null;
   setCanvasCursor("idle");
-  if (suppressNextContextMenu) {
-    setTimeout(() => {
-      suppressNextContextMenu = false;
-    }, 0);
+  if (wasOrbit && e.button === 2) {
+    suppressContextMenuUntil = performance.now() + 250;
   }
   if (hitToStrike) {
     triggerStrike(hitToStrike);
