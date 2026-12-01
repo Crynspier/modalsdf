@@ -326,30 +326,72 @@ function raymarchPick(clientX, clientY) {
   return [p[0], p[1], p[2]];
 }
 
-// Build accessible spectrum meter buttons
+// Build accessible spectrum meter buttons with permanent modal profile + live audio energy
 const barsEl = document.getElementById("spec-bars");
+const barWraps = [];
 const barNodes = [];
+const barBases = [];
+const barFreqs = [];
 for (let k = 0; k < NUM_MODES; k++) {
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.className = "sbar-wrap";
+  btn.className = k === 0 ? "sbar-wrap is-selected" : "sbar-wrap";
   btn.setAttribute("role", "listitem");
   btn.setAttribute("aria-label", `Inspect vibration mode ${k}`);
+
+  const freqLbl = document.createElement("span");
+  freqLbl.className = "sbar-freq";
+  freqLbl.textContent = "--";
+
+  const track = document.createElement("span");
+  track.className = "sbar-track";
+
+  const base = document.createElement("span");
+  base.className = "sbar-base";
+  const restingPct = Math.round(52 / (1 + 0.08 * k));
+  base.style.height = `${restingPct}%`;
+
   const bar = document.createElement("span");
   bar.className = k === 0 ? "sbar selected" : "sbar";
+
+  track.appendChild(base);
+  track.appendChild(bar);
+
   const lbl = document.createElement("span");
   lbl.className = "sbar-lbl";
-  lbl.textContent = String(k);
-  btn.appendChild(bar);
+  lbl.textContent = `M${k}`;
+
+  btn.appendChild(freqLbl);
+  btn.appendChild(track);
   btn.appendChild(lbl);
   btn.addEventListener("click", () => selectMode(k));
   barsEl.appendChild(btn);
+  barWraps.push(btn);
   barNodes.push(bar);
+  barBases.push(base);
+  barFreqs.push(freqLbl);
+}
+
+function formatShortHz(hz) {
+  if (!hz || hz <= 0) return "--";
+  if (hz >= 1000) return `${(hz / 1000).toFixed(1)}k`;
+  return `${Math.round(hz)}`;
 }
 
 function updateModeSelectionUI() {
+  const maxF = Math.max(1, ...modeFreqs);
   for (let i = 0; i < barNodes.length; i++) {
-    barNodes[i].classList.toggle("selected", i === viewMode);
+    const isSel = i === viewMode;
+    barWraps[i].classList.toggle("is-selected", isSel);
+    barNodes[i].classList.toggle("selected", isSel);
+    const hz = modeFreqs[i] || 0;
+    barFreqs[i].textContent = formatShortHz(hz);
+    barWraps[i].setAttribute("aria-label", `Inspect vibration mode ${i}, ${hz.toFixed(0)} Hz`);
+    // Standing modal prominence envelope (always visible even at rest)
+    const weight = 1 / (1 + 0.08 * i);
+    const freqNorm = hz > 0 ? Math.min(1, Math.log10(1 + (9 * hz) / maxF)) : 0.3;
+    const basePct = Math.round(20 + 36 * weight * (0.65 + 0.35 * freqNorm));
+    barBases[i].style.height = `${basePct}%`;
   }
   const f = modeFreqs[viewMode] || 0;
   document.getElementById("vmode-val").textContent = `Mode ${viewMode} (${f.toFixed(0)} Hz)`;
@@ -805,8 +847,8 @@ async function bootstrap() {
 function renderLoop() {
   const now = performance.now() * 0.001;
   for (let k = 0; k < NUM_MODES; k++) {
-    const h = Math.min(54, Math.max(4, (modeAmps[k] || 0) * 160));
-    barNodes[k].style.height = `${h.toFixed(1)}px`;
+    const pct = Math.min(100, (modeAmps[k] || 0) * 320);
+    barNodes[k].style.height = `${pct.toFixed(1)}%`;
   }
   const energy = modeAmps[viewMode] || 0;
   if (glReady) {

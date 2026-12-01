@@ -20,11 +20,13 @@
 
 html,
 body {
-  height: 100%;
+  height: 100dvh;
   background: var(--chassis);
   color: var(--silk);
   font-family: var(--sans);
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .bench-header {
@@ -85,7 +87,8 @@ body {
 .bench-grid {
   display: grid;
   grid-template-columns: 320px 1fr;
-  height: calc(100vh - 48px);
+  flex: 1;
+  min-height: 0;
 }
 
 .rack {
@@ -209,9 +212,10 @@ input:focus-visible {
 .chamber {
   position: relative;
   display: grid;
-  grid-template-rows: 1fr 112px;
+  grid-template-rows: minmax(0, 1fr) 144px;
   background: var(--well);
   overflow: hidden;
+  min-height: 0;
 }
 
 #gl {
@@ -256,10 +260,11 @@ input:focus-visible {
 .scope-deck {
   background: var(--faceplate);
   border-top: 1px solid var(--bevel);
-  padding: 8px 14px 10px;
+  padding: 10px 16px 14px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+  gap: 8px;
 }
 
 .scope-head {
@@ -278,40 +283,88 @@ input:focus-visible {
 }
 
 .spec-bars {
-  display: flex;
-  align-items: flex-end;
-  gap: 5px;
-  height: 70px;
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  gap: 6px;
+  flex: 1;
+  min-height: 0;
 }
 
 .sbar-wrap {
-  flex: 1;
   height: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: flex-end;
-  background: transparent;
-  border: none;
-  padding: 0;
+  justify-content: space-between;
+  gap: 4px;
+  background: var(--chassis);
+  border: 1px solid var(--bevel);
+  padding: 4px 4px 5px;
   cursor: pointer;
 }
 
-.sbar {
-  width: 100%;
-  min-height: 4px;
-  background: var(--phosphor);
+.sbar-wrap.is-selected {
+  border-color: var(--amber);
+  background: rgba(240, 168, 48, 0.08);
 }
 
-.sbar.selected {
-  background: var(--amber);
+.sbar-freq {
+  font-family: var(--mono);
+  font-size: 9px;
+  color: var(--silk-dim);
+  white-space: nowrap;
 }
 
 .sbar-lbl {
   font-family: var(--mono);
   font-size: 9.5px;
   color: var(--silk-dim);
-  margin-top: 3px;
+  line-height: 1;
+}
+
+.sbar-wrap.is-selected .sbar-freq,
+.sbar-wrap.is-selected .sbar-lbl {
+  color: var(--amber);
+  font-weight: 700;
+}
+
+.sbar-track {
+  position: relative;
+  width: 100%;
+  flex: 1;
+  min-height: 36px;
+  background: var(--well);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  overflow: hidden;
+  display: flex;
+  align-items: flex-end;
+}
+
+.sbar-base {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(74, 222, 128, 0.24);
+  border-top: 2px solid rgba(74, 222, 128, 0.65);
+}
+
+.sbar-wrap.is-selected .sbar-base {
+  background: rgba(240, 168, 48, 0.26);
+  border-top-color: var(--amber);
+}
+
+.sbar {
+  position: relative;
+  width: 100%;
+  height: 0%;
+  background: var(--phosphor);
+  box-shadow: 0 0 8px rgba(74, 222, 128, 0.45);
+}
+
+.sbar.selected {
+  background: var(--amber);
+  box-shadow: 0 0 8px rgba(240, 168, 48, 0.55);
 }
 
 @media (max-width: 860px) {
