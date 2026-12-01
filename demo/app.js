@@ -173,7 +173,9 @@ let wasmBytes = null;
 let pickerWasm = null; // Lightweight main-thread Wasm instance for SDF picking + instant volume preview
 let audioCtx = null;
 let workletNode = null;
+let audioInitPromise = null;
 let workletReady = false;
+let workletBuilt = false;
 let modeFreqs = new Array(NUM_MODES).fill(0);
 let modeAmps = new Array(NUM_MODES).fill(0);
 let lastVolume = new Uint8Array(GRID_RES ** 3).fill(128);
@@ -357,7 +359,7 @@ function updateModeSelectionUI() {
 function selectMode(k) {
   viewMode = clamp(k, 0, NUM_MODES - 1);
   updateModeSelectionUI();
-  if (workletReady && workletNode) {
+  if (workletNode) {
     workletNode.port.postMessage({ type: "modeVol", modeIdx: viewMode, grid: GRID_RES });
   } else if (pickerWasm) {
     const ptr = pickerWasm.msdf_fill_mode_volume(viewMode);
@@ -365,20 +367,37 @@ function selectMode(k) {
   }
 }
 
+function updateAudioBadge() {
+  const badge = document.getElementById("audio-badge");
+  if (!audioCtx) {
+    badge.textContent = "AUDIO: STANDBY";
+  } else if (audioCtx.state === "running" && workletReady) {
+    badge.textContent = `AUDIO: LIVE ${(audioCtx.sampleRate / 1000).toFixed(1)}KHZ`;
+  } else if (workletReady) {
+    badge.textContent = "AUDIO: READY (CLICK)";
+  } else {
+    badge.textContent = "AUDIO: LOADING";
+  }
+}
+
+function buildPayload() {
+  return {
+    type: "build",
+    shapeA,
+    shapeB,
+    morph,
+    grid: GRID_RES,
+    modes: NUM_MODES,
+    stiffness,
+    material,
+    pitch,
+    viewMode,
+  };
+}
+
 function sendBuildToEngine() {
-  if (workletReady && workletNode) {
-    workletNode.port.postMessage({
-      type: "build",
-      shapeA,
-      shapeB,
-      morph,
-      grid: GRID_RES,
-      modes: NUM_MODES,
-      stiffness,
-      material,
-      pitch,
-      viewMode,
-    });
+  if (workletNode) {
+    workletNode.port.postMessage(buildPayload());
     return;
   }
   if (!pickerWasm) return;
@@ -398,8 +417,8 @@ function sendBuildToEngine() {
   updateModeSelectionUI();
 }
 
-async function ensureAudioWorklet() {
-  if (!wasmBytes) return;
+// Call synchronously at the top of any user gesture so browser autoplay policies always unlock AudioContext.
+function unlockAudioSync() {
   if (!audioCtx) {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC?.prototype.audioWorklet) {
@@ -407,108 +426,219 @@ async function ensureAudioWorklet() {
       return;
     }
     audioCtx = new AC();
-    try {
-      await audioCtx.audioWorklet.addModule("worklet.js");
-      workletNode = new AudioWorkletNode(audioCtx, "modalsdf-processor", {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-        processorOptions: { wasmBytes: wasmBytes.slice(0) },
-      });
-      workletNode.port.onmessage = (ev) => {
-        const d = ev.data;
-        if (d.type === "ready") {
-          workletReady = true;
-          document.getElementById("audio-badge").textContent = "AUDIO: WORKLET LIVE";
-          sendBuildToEngine();
-        } else if (d.type === "built") {
-          modeFreqs = d.freqs;
-          uploadVolume(d.vol);
-          document.getElementById("solve-info").textContent = `SOLVED ${d.freqs.length}M / ${d.ms}MS`;
-          document.getElementById("stat-cells").textContent = `Cells: ${d.cells}`;
-          document.getElementById("stat-f0").textContent = `f₀: ${(modeFreqs[0] || 0).toFixed(1)} Hz`;
-          updateModeSelectionUI();
-        } else if (d.type === "freqs") {
-          modeFreqs = d.freqs;
-          document.getElementById("stat-f0").textContent = `f₀: ${(modeFreqs[0] || 0).toFixed(1)} Hz`;
-          updateModeSelectionUI();
-        } else if (d.type === "modeVol") {
-          uploadVolume(d.vol);
-        } else if (d.type === "amps") {
-          modeAmps = d.amps;
-        }
-      };
-      workletNode.connect(audioCtx.destination);
-    } catch (err) {
-      document.getElementById("audio-badge").textContent = "AUDIO: INIT ERR";
-      showFallback(`AudioWorklet requires HTTP/HTTPS serving: ${err.message || err}`);
-    }
+    audioCtx.addEventListener("statechange", updateAudioBadge);
   }
   if (audioCtx.state === "suspended") {
-    await audioCtx.resume();
+    audioCtx.resume().catch((err) => {
+      console.debug("AudioContext resume awaiting gesture:", err);
+    });
   }
+  updateAudioBadge();
+}
+
+function ensureAudioWorklet() {
+  if (!wasmBytes) return Promise.resolve(false);
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC?.prototype.audioWorklet) {
+      document.getElementById("audio-badge").textContent = "AUDIO: WORKLET UNSUPPORTED";
+      return Promise.resolve(false);
+    }
+    audioCtx = new AC();
+    audioCtx.addEventListener("statechange", updateAudioBadge);
+  }
+  if (!audioInitPromise) {
+    updateAudioBadge();
+    audioInitPromise = (async () => {
+      try {
+        await audioCtx.audioWorklet.addModule("worklet.js");
+        workletNode = new AudioWorkletNode(audioCtx, "modalsdf-processor", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          processorOptions: { wasmBytes: wasmBytes.slice(0) },
+        });
+        workletNode.port.onmessage = (ev) => {
+          const d = ev.data;
+          if (d.type === "ready") {
+            workletReady = true;
+            updateAudioBadge();
+          } else if (d.type === "built") {
+            workletBuilt = true;
+            modeFreqs = d.freqs;
+            uploadVolume(d.vol);
+            document.getElementById("solve-info").textContent =
+              `SOLVED ${d.freqs.length}M / ${d.ms}MS`;
+            document.getElementById("stat-cells").textContent = `Cells: ${d.cells}`;
+            document.getElementById("stat-f0").textContent =
+              `f₀: ${(modeFreqs[0] || 0).toFixed(1)} Hz`;
+            updateModeSelectionUI();
+          } else if (d.type === "freqs") {
+            modeFreqs = d.freqs;
+            document.getElementById("stat-f0").textContent =
+              `f₀: ${(modeFreqs[0] || 0).toFixed(1)} Hz`;
+            updateModeSelectionUI();
+          } else if (d.type === "modeVol") {
+            uploadVolume(d.vol);
+          } else if (d.type === "amps") {
+            modeAmps = d.amps;
+          } else if (d.type === "error") {
+            document.getElementById("audio-badge").textContent = "AUDIO: WASM ERR";
+            showFallback(`AudioWorklet Wasm error: ${d.message}`);
+          }
+        };
+        workletNode.connect(audioCtx.destination);
+        // Queued inside worklet.js until Wasm instantiation completes, then runs immediately.
+        workletNode.port.postMessage(buildPayload());
+        return true;
+      } catch (err) {
+        audioInitPromise = null;
+        document.getElementById("audio-badge").textContent = "AUDIO: INIT ERR";
+        showFallback(`AudioWorklet requires HTTP/HTTPS serving: ${err.message || err}`);
+        return false;
+      }
+    })();
+  }
+  return audioInitPromise;
 }
 
 async function triggerStrike(pos, impulse = 1.15) {
-  await ensureAudioWorklet();
+  unlockAudioSync();
   strikePos = pos;
   strikeTime = performance.now() * 0.001;
   document.getElementById("strike-info").textContent =
     `HIT: ${pos[0].toFixed(2)}, ${pos[1].toFixed(2)}, ${pos[2].toFixed(2)}`;
-  if (workletReady && workletNode) {
+  const ok = await ensureAudioWorklet();
+  if (audioCtx && audioCtx.state === "suspended") {
+    try {
+      await audioCtx.resume();
+    } catch (err) {
+      console.debug("AudioContext resume deferred:", err);
+    }
+  }
+  updateAudioBadge();
+  if (ok && workletNode) {
     workletNode.port.postMessage({ type: "strike", x: pos[0], y: pos[1], z: pos[2], impulse });
   }
 }
 
-// Unified Pointer Events (desktop + touch)
+function setCanvasCursor(kind) {
+  canvas.classList.toggle("cursor-strike", kind === "strike");
+  canvas.classList.toggle("cursor-scrape", kind === "scrape");
+  canvas.classList.toggle("cursor-orbit", kind === "orbit");
+}
+
+// Suppress native browser right-click menu on canvas and during/after right-drag orbit
+let suppressNextContextMenu = false;
+canvas.addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+});
+window.addEventListener("contextmenu", (e) => {
+  if (pointerRole === "orbit" || suppressNextContextMenu) {
+    e.preventDefault();
+    suppressNextContextMenu = false;
+  }
+});
+
+// Unified Pointer Events:
+// - Right-drag / Middle-drag anywhere, or Left-drag on backdrop: Orbit immediately
+// - Left-click on object (Strike mode): Click (<threshold) strikes; Drag (>threshold) orbits smoothly
+// - Left-drag on object (Scrape mode or Shift held): Continuously bows/scrapes the surface
 let activePointer = null;
-let pointerRole = null;
+let pointerRole = null; // "orbit" | "scrape" | "pending-strike"
+let downX = 0;
+let downY = 0;
 let lastX = 0;
 let lastY = 0;
+let downHit = null;
 
 canvas.addEventListener("pointerdown", async (e) => {
+  if (activePointer !== null) return;
+  unlockAudioSync();
   activePointer = e.pointerId;
+  downX = e.clientX;
+  downY = e.clientY;
   lastX = e.clientX;
   lastY = e.clientY;
+  downHit = null;
   canvas.setPointerCapture(e.pointerId);
-  const hit = raymarchPick(e.clientX, e.clientY);
-  if (hit && e.button === 0) {
-    if (interactionMode === "scrape" || e.shiftKey) {
-      pointerRole = "scrape";
-      await ensureAudioWorklet();
-      if (workletReady && workletNode) {
-        workletNode.port.postMessage({
-          type: "scrape",
-          x: hit[0],
-          y: hit[1],
-          z: hit[2],
-          velocity: 0.8,
-          pressure: 1.0,
-        });
-      }
-    } else {
-      pointerRole = "strike";
-      await triggerStrike(hit);
-    }
-  } else {
+
+  // Right-click (2) or Middle-click (1) ALWAYS orbits immediately without popping context menu
+  if (e.button === 2 || e.button === 1) {
+    if (e.button === 2) suppressNextContextMenu = true;
     pointerRole = "orbit";
+    setCanvasCursor("orbit");
+    return;
+  }
+
+  const hit = raymarchPick(e.clientX, e.clientY);
+  if (!hit) {
+    pointerRole = "orbit";
+    setCanvasCursor("orbit");
+    return;
+  }
+
+  if (interactionMode === "scrape" || e.shiftKey) {
+    pointerRole = "scrape";
+    setCanvasCursor("scrape");
+    const ok = await ensureAudioWorklet();
+    if (ok && workletNode) {
+      workletNode.port.postMessage({
+        type: "scrape",
+        x: hit[0],
+        y: hit[1],
+        z: hit[2],
+        velocity: 0.85,
+        pressure: 1.0,
+      });
+    }
+    strikePos = hit;
+    strikeTime = performance.now() * 0.001;
+  } else {
+    // Wait for drag threshold: quick click strikes, drag smoothly orbits the object
+    pointerRole = "pending-strike";
+    downHit = hit;
   }
 });
 
 canvas.addEventListener("pointermove", (e) => {
-  if (activePointer !== e.pointerId) return;
+  if (activePointer !== e.pointerId) {
+    if (activePointer === null && e.pointerType === "mouse") {
+      const hoverHit = raymarchPick(e.clientX, e.clientY);
+      if (hoverHit) {
+        setCanvasCursor(interactionMode === "scrape" || e.shiftKey ? "scrape" : "strike");
+      } else {
+        setCanvasCursor("idle");
+      }
+    }
+    return;
+  }
+
   const dx = e.clientX - lastX;
   const dy = e.clientY - lastY;
   lastX = e.clientX;
   lastY = e.clientY;
+
+  if (pointerRole === "pending-strike") {
+    const threshold = e.pointerType === "touch" ? 10 : 5;
+    if (Math.hypot(e.clientX - downX, e.clientY - downY) > threshold) {
+      pointerRole = "orbit";
+      downHit = null;
+      setCanvasCursor("orbit");
+      yaw -= dx * 0.008;
+      pitchCam = clamp(pitchCam + dy * 0.008, -1.35, 1.35);
+    }
+    return;
+  }
+
   if (pointerRole === "orbit") {
     yaw -= dx * 0.008;
     pitchCam = clamp(pitchCam + dy * 0.008, -1.35, 1.35);
-  } else if (pointerRole === "scrape" && workletReady && workletNode) {
+  } else if (pointerRole === "scrape" && workletNode && workletBuilt) {
     const hit = raymarchPick(e.clientX, e.clientY);
     if (hit) {
-      const velocity = Math.min(2.0, Math.hypot(dx, dy) * 0.12);
-      if (velocity > 0.05) {
+      const velocity = Math.min(2.0, Math.hypot(dx, dy) * 0.14);
+      if (velocity > 0.04) {
         workletNode.port.postMessage({
           type: "scrape",
           x: hit[0],
@@ -524,16 +654,28 @@ canvas.addEventListener("pointermove", (e) => {
   }
 });
 
-canvas.addEventListener("pointerup", (e) => {
-  if (activePointer === e.pointerId) {
-    activePointer = null;
-    pointerRole = null;
+function releasePointer(e, shouldStrike) {
+  if (activePointer !== e.pointerId) return;
+  if (canvas.hasPointerCapture(e.pointerId)) {
+    canvas.releasePointerCapture(e.pointerId);
   }
-});
-canvas.addEventListener("pointercancel", () => {
+  const hitToStrike = shouldStrike && pointerRole === "pending-strike" ? downHit : null;
   activePointer = null;
   pointerRole = null;
-});
+  downHit = null;
+  setCanvasCursor("idle");
+  if (suppressNextContextMenu) {
+    setTimeout(() => {
+      suppressNextContextMenu = false;
+    }, 0);
+  }
+  if (hitToStrike) {
+    triggerStrike(hitToStrike);
+  }
+}
+
+canvas.addEventListener("pointerup", (e) => releasePointer(e, true));
+canvas.addEventListener("pointercancel", (e) => releasePointer(e, false));
 
 canvas.addEventListener(
   "wheel",
@@ -582,7 +724,7 @@ document.getElementById("stiff-slider").addEventListener("input", (e) => {
 });
 document.getElementById("material").addEventListener("change", (e) => {
   material = Number(e.target.value);
-  if (workletReady && workletNode) {
+  if (workletNode) {
     workletNode.port.postMessage({ type: "material", material, pitch });
   } else {
     sendBuildToEngine();
@@ -591,7 +733,7 @@ document.getElementById("material").addEventListener("change", (e) => {
 document.getElementById("pitch-slider").addEventListener("input", (e) => {
   pitch = Number(e.target.value);
   document.getElementById("pitch-val").textContent = `${pitch.toFixed(2)}×`;
-  if (workletReady && workletNode) {
+  if (workletNode) {
     workletNode.port.postMessage({ type: "material", material, pitch });
   } else {
     sendBuildToEngine();
@@ -646,6 +788,8 @@ async function bootstrap() {
     document.getElementById("wasm-badge").textContent =
       `WASM ${(wasmBytes.byteLength / 1024).toFixed(1)} KB`;
     sendBuildToEngine();
+    // Preload AudioWorklet + Wasm while AudioContext is suspended so the very first click sounds immediately.
+    ensureAudioWorklet();
   } catch (err) {
     document.getElementById("wasm-badge").textContent = "WASM ERR";
     showFallback(String(err.message || err));

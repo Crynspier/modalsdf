@@ -219,7 +219,21 @@ input:focus-visible {
   height: 100%;
   display: block;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+}
+
+#gl.cursor-strike {
   cursor: crosshair;
+}
+
+#gl.cursor-scrape {
+  cursor: cell;
+}
+
+#gl.cursor-orbit {
+  cursor: grabbing;
 }
 
 .fallback-banner {
