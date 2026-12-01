@@ -171,6 +171,11 @@ static int test_3d_bell_and_strike_position(void) {
 
     const int N_SAMPLES = 48000; /* 1 second */
     float *pcm = (float *)malloc((size_t)N_SAMPLES * sizeof(float));
+    if (!pcm) {
+        fprintf(stderr, "FAIL: out of memory allocating PCM\n");
+        free(mbuf); free(sbuf);
+        return 0;
+    }
     clock_t r0 = clock();
     msdf_voice_render(&voice, pcm, N_SAMPLES);
     double render_ms = 1000.0 * (double)(clock() - r0) / (double)CLOCKS_PER_SEC;

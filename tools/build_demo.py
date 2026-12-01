@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Bundle demo/modalsdf.wasm into standalone demo/index.html."""
-import base64
+"""Sync wasm/worklet.js and compiled Wasm into demo/ for GitHub Pages."""
 import pathlib
+import shutil
 
 repo = pathlib.Path(__file__).resolve().parent.parent
-tpl = (repo / "demo" / "template.html").read_text(encoding="utf-8")
-wasm_b64 = base64.b64encode((repo / "demo" / "modalsdf.wasm").read_bytes()).decode("ascii")
-out = tpl.replace("__MODALSDF_WASM_BASE64__", wasm_b64)
-(repo / "demo" / "index.html").write_text(out, encoding="utf-8", newline="\n")
-print(f"Built standalone ModalSDF demo/index.html ({len(out):,} bytes)")
+shutil.copy2(repo / "wasm" / "worklet.js", repo / "demo" / "worklet.js")
+wasm_src = (
+    repo / "wasm" / "target" / "wasm32-unknown-unknown" / "release"
+    / "modalsdf_wasm.wasm"
+)
+if wasm_src.exists():
+    shutil.copy2(wasm_src, repo / "demo" / "modalsdf.wasm")
+print("Synced demo/worklet.js and demo/modalsdf.wasm.")

@@ -405,38 +405,17 @@ static void msdf_jacobi_sym(float *H, float *Q, float *evals, int n) {
     }
 }
 
-MSDF_API int msdf_build(const msdf_build_config *cfg,
-                        msdf_eval_fn sdf,
-                        void *user_ctx,
-                        void *model_buf,
-                        size_t model_buf_bytes,
-                        void *scratch_buf,
-                        size_t scratch_buf_bytes,
-                        msdf_model *out_model) {
-    if (!cfg || !sdf || !model_buf || !scratch_buf || !out_model) return 0;
+static const int MSDF_D6[6][3] = {
+    {-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}
+};
+
+static void msdf_voxelize(const msdf_build_config *cfg, msdf_eval_fn sdf,
+                          void *user_ctx, float dx, float dy, float dz,
+                          uint8_t *mask, int16_t *voxel_to_cell) {
     int gx = cfg->grid_x, gy = cfg->grid_y, gz = cfg->grid_z;
-    if (gx < 2 || gy < 2 || gz < 1) return 0;
-    int M = cfg->num_modes;
-    if (M < 1) M = 1;
-    if (M > MSDF_MAX_MODES) M = MSDF_MAX_MODES;
-    int max_iters = (cfg->max_iters > 0) ? cfg->max_iters : 40;
-
-    float dx = (cfg->max_x - cfg->min_x) / (float)gx;
-    float dy = (cfg->max_y - cfg->min_y) / (float)gy;
-    float dz = (gz > 1) ? ((cfg->max_z - cfg->min_z) / (float)gz) : dx;
-    float h = (gz > 1) ? ((dx + dy + dz) / 3.0f) : (0.5f * (dx + dy));
-    if (h <= 1e-7f) return 0;
-
-    int total_voxels = gx * gy * gz;
-    msdf_arena sa = { (uint8_t *)scratch_buf, scratch_buf_bytes, 0 };
-    int16_t *voxel_to_cell = (int16_t *)msdf_arena_alloc(&sa, (size_t)total_voxels * sizeof(int16_t));
-    int32_t *bfs_q         = (int32_t *)msdf_arena_alloc(&sa, (size_t)total_voxels * sizeof(int32_t));
-    uint8_t *mask          = (uint8_t *)msdf_arena_alloc(&sa, (size_t)total_voxels * sizeof(uint8_t));
-    if (!voxel_to_cell || !bfs_q || !mask) return 0;
-
-    /* 1. Evaluate SDF at voxel centers */
     for (int iz = 0; iz < gz; ++iz) {
-        float wz = (gz > 1) ? (cfg->min_z + ((float)iz + 0.5f) * dz) : 0.5f * (cfg->min_z + cfg->max_z);
+        float wz = (gz > 1) ? (cfg->min_z + ((float)iz + 0.5f) * dz)
+                            : 0.5f * (cfg->min_z + cfg->max_z);
         for (int iy = 0; iy < gy; ++iy) {
             float wy = cfg->min_y + ((float)iy + 0.5f) * dy;
             for (int ix = 0; ix < gx; ++ix) {
@@ -447,106 +426,81 @@ MSDF_API int msdf_build(const msdf_build_config *cfg,
             }
         }
     }
+}
 
-    /* 2. Extract largest 6-connected interior component to guarantee single nullspace mode */
-    int best_count = 0;
-    int best_seed = -1;
-    const int d6[6][3] = { {-1,0,0},{1,0,0},{0,-1,0},{0,1,0},{0,0,-1},{0,0,1} };
-    for (int v = 0; v < total_voxels; ++v) {
-        if (mask[v] != 1u) continue;
-        int head = 0, tail = 0;
-        bfs_q[tail++] = v;
-        mask[v] = 2u;
-        while (head < tail) {
-            int cur = bfs_q[head++];
-            int ix = cur % gx;
-            int iy = (cur / gx) % gy;
-            int iz = cur / (gx * gy);
-            for (int d = 0; d < 6; ++d) {
-                int nx = ix + d6[d][0], ny = iy + d6[d][1], nz = iz + d6[d][2];
-                if (nx < 0 || nx >= gx || ny < 0 || ny >= gy || nz < 0 || nz >= gz) continue;
-                int ni = (nz * gy + ny) * gx + nx;
-                if (mask[ni] == 1u) {
-                    mask[ni] = 2u;
-                    bfs_q[tail++] = ni;
-                }
+static int msdf_bfs_flood(int gx, int gy, int gz, int seed,
+                          uint8_t from_val, uint8_t to_val,
+                          uint8_t *mask, int32_t *bfs_q) {
+    int head = 0, tail = 0;
+    bfs_q[tail++] = seed;
+    mask[seed] = to_val;
+    while (head < tail) {
+        int cur = bfs_q[head++];
+        int ix = cur % gx;
+        int iy = (cur / gx) % gy;
+        int iz = cur / (gx * gy);
+        for (int d = 0; d < 6; ++d) {
+            int nx = ix + MSDF_D6[d][0];
+            int ny = iy + MSDF_D6[d][1];
+            int nz = iz + MSDF_D6[d][2];
+            if (nx < 0 || nx >= gx || ny < 0 || ny >= gy || nz < 0 || nz >= gz) continue;
+            int ni = (nz * gy + ny) * gx + nx;
+            if (mask[ni] == from_val) {
+                mask[ni] = to_val;
+                bfs_q[tail++] = ni;
             }
         }
-        if (tail > best_count) {
-            best_count = tail;
-            best_seed = v;
-        }
+    }
+    return tail;
+}
+
+static int msdf_extract_largest_cc(int gx, int gy, int gz,
+                                   uint8_t *mask, int32_t *bfs_q) {
+    int total = gx * gy * gz;
+    int best_count = 0, best_seed = -1;
+    for (int v = 0; v < total; ++v) {
+        if (mask[v] != 1u) continue;
+        int cnt = msdf_bfs_flood(gx, gy, gz, v, 1u, 2u, mask, bfs_q);
+        if (cnt > best_count) { best_count = cnt; best_seed = v; }
     }
     if (best_count < 4 || best_seed < 0) return 0;
+    return msdf_bfs_flood(gx, gy, gz, best_seed, 2u, 3u, mask, bfs_q);
+}
 
-    /* Relabel only the largest connected component as active (= 3) */
-    int N = 0;
-    {
-        int head = 0, tail = 0;
-        bfs_q[tail++] = best_seed;
-        mask[best_seed] = 3u;
-        while (head < tail) {
-            int cur = bfs_q[head++];
-            int ix = cur % gx;
-            int iy = (cur / gx) % gy;
-            int iz = cur / (gx * gy);
-            for (int d = 0; d < 6; ++d) {
-                int nx = ix + d6[d][0], ny = iy + d6[d][1], nz = iz + d6[d][2];
-                if (nx < 0 || nx >= gx || ny < 0 || ny >= gy || nz < 0 || nz >= gz) continue;
-                int ni = (nz * gy + ny) * gx + nx;
-                if (mask[ni] == 2u) {
-                    mask[ni] = 3u;
-                    bfs_q[tail++] = ni;
-                }
-            }
-        }
-        N = tail;
-    }
-    if (N > MSDF_MAX_CELLS) return 0;
-    if (M > N - 2) M = N - 2;
-    if (M < 1) return 0;
-
-    /* Allocate persistent model arrays from caller's model_buf */
-    msdf_arena ma = { (uint8_t *)model_buf, model_buf_bytes, 0 };
-    int16_t *cell_coords = (int16_t *)msdf_arena_alloc(&ma, (size_t)N * 3u * sizeof(int16_t));
-    float   *cell_pos    = (float   *)msdf_arena_alloc(&ma, (size_t)N * 3u * sizeof(float));
-    float   *modes_out   = (float   *)msdf_arena_alloc(&ma, (size_t)N * (size_t)M * sizeof(float));
-    if (!cell_coords || !cell_pos || !modes_out) return 0;
-
-    /* Compact active cells in deterministic raster order */
+static void msdf_compact_and_link(const msdf_build_config *cfg, float dx, float dy, float dz,
+                                  const uint8_t *mask, int16_t *voxel_to_cell,
+                                  int16_t *cell_coords, float *cell_pos,
+                                  int16_t *nbr, uint8_t *deg, int N) {
+    int gx = cfg->grid_x, gy = cfg->grid_y, gz = cfg->grid_z;
     int ci = 0;
     for (int iz = 0; iz < gz; ++iz) {
-        float wz = (gz > 1) ? (cfg->min_z + ((float)iz + 0.5f) * dz) : 0.5f * (cfg->min_z + cfg->max_z);
+        float wz = (gz > 1) ? (cfg->min_z + ((float)iz + 0.5f) * dz)
+                            : 0.5f * (cfg->min_z + cfg->max_z);
         for (int iy = 0; iy < gy; ++iy) {
             float wy = cfg->min_y + ((float)iy + 0.5f) * dy;
             for (int ix = 0; ix < gx; ++ix) {
                 int vidx = (iz * gy + iy) * gx + ix;
-                if (mask[vidx] == 3u) {
-                    voxel_to_cell[vidx] = (int16_t)ci;
-                    cell_coords[ci * 3 + 0] = (int16_t)ix;
-                    cell_coords[ci * 3 + 1] = (int16_t)iy;
-                    cell_coords[ci * 3 + 2] = (int16_t)iz;
-                    cell_pos[ci * 3 + 0] = cfg->min_x + ((float)ix + 0.5f) * dx;
-                    cell_pos[ci * 3 + 1] = wy;
-                    cell_pos[ci * 3 + 2] = wz;
-                    ci++;
-                }
+                if (mask[vidx] != 3u) continue;
+                voxel_to_cell[vidx] = (int16_t)ci;
+                cell_coords[ci * 3 + 0] = (int16_t)ix;
+                cell_coords[ci * 3 + 1] = (int16_t)iy;
+                cell_coords[ci * 3 + 2] = (int16_t)iz;
+                cell_pos[ci * 3 + 0] = cfg->min_x + ((float)ix + 0.5f) * dx;
+                cell_pos[ci * 3 + 1] = wy;
+                cell_pos[ci * 3 + 2] = wz;
+                ci++;
             }
         }
     }
-
-    /* Build sparse 6-neighbor adjacency table */
-    int16_t *nbr = (int16_t *)msdf_arena_alloc(&sa, (size_t)N * 6u * sizeof(int16_t));
-    uint8_t *deg = (uint8_t *)msdf_arena_alloc(&sa, (size_t)N * sizeof(uint8_t));
-    if (!nbr || !deg) return 0;
-
     for (int i = 0; i < N; ++i) {
         int ix = cell_coords[i * 3 + 0];
         int iy = cell_coords[i * 3 + 1];
         int iz = cell_coords[i * 3 + 2];
         uint8_t dg = 0;
         for (int d = 0; d < 6; ++d) {
-            int nx = ix + d6[d][0], ny = iy + d6[d][1], nz = iz + d6[d][2];
+            int nx = ix + MSDF_D6[d][0];
+            int ny = iy + MSDF_D6[d][1];
+            int nz = iz + MSDF_D6[d][2];
             int16_t nb = -1;
             if (nx >= 0 && nx < gx && ny >= 0 && ny < gy && nz >= 0 && nz < gz) {
                 nb = voxel_to_cell[(nz * gy + ny) * gx + nx];
@@ -556,25 +510,10 @@ MSDF_API int msdf_build(const msdf_build_config *cfg,
         }
         deg[i] = dg;
     }
+}
 
-    /* 3. Orthonormalized Preconditioned LOBPCG for lowest M non-zero eigenmodes */
-    int B = M + 2;
-    if (B > MSDF_MAX_MODES + 2) B = MSDF_MAX_MODES + 2;
-    if (B > N - 1) B = N - 1;
-    int S = 3 * B;
-
-    float *V      = (float *)msdf_arena_alloc(&sa, (size_t)N * (size_t)S * sizeof(float));
-    float *KV     = (float *)msdf_arena_alloc(&sa, (size_t)N * (size_t)S * sizeof(float));
-    float *X_next = (float *)msdf_arena_alloc(&sa, (size_t)N * (size_t)B * sizeof(float));
-    float *P_dir  = (float *)msdf_arena_alloc(&sa, (size_t)N * (size_t)B * sizeof(float));
-    float *tmp1   = (float *)msdf_arena_alloc(&sa, (size_t)N * sizeof(float));
-    float *tmp2   = (float *)msdf_arena_alloc(&sa, (size_t)N * sizeof(float));
-    float *H      = (float *)msdf_arena_alloc(&sa, (size_t)S * (size_t)S * sizeof(float));
-    float *Q      = (float *)msdf_arena_alloc(&sa, (size_t)S * (size_t)S * sizeof(float));
-    float *evals  = (float *)msdf_arena_alloc(&sa, (size_t)S * sizeof(float));
-    if (!V || !KV || !X_next || !P_dir || !tmp1 || !tmp2 || !H || !Q || !evals) return 0;
-
-    /* Deterministic smooth+random initial guess for fast low-frequency convergence */
+static int msdf_init_basis(int N, int B, int gz, const float *cell_pos,
+                           float *V, float *tmp1) {
     uint32_t rng = 0x9e3779b9u;
     int n_init = 0;
     for (int k = 0; k < B; ++k) {
@@ -596,122 +535,92 @@ MSDF_API int msdf_build(const msdf_build_config *cfg,
         }
         if (msdf_orthonormalize_col(V, N, n_init, tmp1)) n_init++;
     }
-    B = n_init;
-    if (M > B) M = B;
+    return n_init;
+}
 
-    float inv_h2 = 1.0f / (h * h);
-    int has_P = 0;
-    float lam[MSDF_MAX_MODES + 4];
-    for (int i = 0; i < B; ++i) lam[i] = 0.0f;
+typedef struct {
+    const int16_t *nbr;
+    const uint8_t *deg;
+    int N, M, B, S, max_iters;
+    float h, blend;
+    float *V, *KV, *X_next, *P_dir, *tmp1, *tmp2, *H, *Q, *evals;
+} msdf_lobpcg_ctx;
 
-    /* Initial K*X */
+static void msdf_lobpcg_step(msdf_lobpcg_ctx *c, float *lam, int *has_P, int iter, float *out_res) {
+    int N = c->N, B = c->B, S = c->S, ncols = B;
+    float inv_h2 = 1.0f / (c->h * c->h), max_res = 0.0f;
     for (int k = 0; k < B; ++k) {
-        msdf_apply_K(nbr, deg, N, h, cfg->stiffness_blend,
-                     V + (size_t)k * (size_t)N, KV + (size_t)k * (size_t)N, tmp2);
-        lam[k] = msdf_dot(V + (size_t)k * (size_t)N, KV + (size_t)k * (size_t)N, N);
+        const float *xk = c->V + (size_t)k * (size_t)N;
+        const float *kxk = c->KV + (size_t)k * (size_t)N;
+        double r2 = 0.0;
+        for (int i = 0; i < N; ++i) {
+            float ri = kxk[i] - lam[k] * xk[i];
+            c->tmp1[i] = ri;
+            r2 += (double)ri * (double)ri;
+        }
+        float rel_r = sqrtf((float)r2) / (fabsf(lam[k]) + 1e-4f);
+        if (k < c->M && rel_r > max_res) max_res = rel_r;
+        if (rel_r < 2e-3f && iter > 3) continue;
+        msdf_precondition(c->nbr, c->deg, N, inv_h2, c->tmp1, c->tmp2);
+        if (ncols < S && msdf_orthonormalize_col(c->V, N, ncols, c->tmp2)) {
+            msdf_apply_K(c->nbr, c->deg, N, c->h, c->blend,
+                         c->V + (size_t)ncols * (size_t)N,
+                         c->KV + (size_t)ncols * (size_t)N, c->tmp1);
+            ncols++;
+        }
     }
-
-    for (int iter = 0; iter < max_iters; ++iter) {
-        int ncols = B;
-        float max_res = 0.0f;
-
-        /* Append preconditioned residuals W = T(K*x_k - lam_k * x_k) */
+    *out_res = max_res;
+    if (max_res < 1e-3f && iter >= 6) return;
+    if (*has_P) {
         for (int k = 0; k < B; ++k) {
-            const float *xk  = V  + (size_t)k * (size_t)N;
-            const float *kxk = KV + (size_t)k * (size_t)N;
-            float lk = lam[k];
-            double r2 = 0.0;
-            for (int i = 0; i < N; ++i) {
-                float ri = kxk[i] - lk * xk[i];
-                tmp1[i] = ri;
-                r2 += (double)ri * (double)ri;
-            }
-            float rel_r = sqrtf((float)r2) / (fabsf(lk) + 1e-4f);
-            if (k < M && rel_r > max_res) max_res = rel_r;
-            if (rel_r < 2e-3f && iter > 3) continue;
-
-            msdf_precondition(nbr, deg, N, inv_h2, tmp1, tmp2);
-            if (ncols < S && msdf_orthonormalize_col(V, N, ncols, tmp2)) {
-                msdf_apply_K(nbr, deg, N, h, cfg->stiffness_blend,
-                             V + (size_t)ncols * (size_t)N,
-                             KV + (size_t)ncols * (size_t)N, tmp1);
+            memcpy(c->tmp1, c->P_dir + (size_t)k * (size_t)N, (size_t)N * sizeof(float));
+            if (ncols < S && msdf_orthonormalize_col(c->V, N, ncols, c->tmp1)) {
+                msdf_apply_K(c->nbr, c->deg, N, c->h, c->blend,
+                             c->V + (size_t)ncols * (size_t)N,
+                             c->KV + (size_t)ncols * (size_t)N, c->tmp2);
                 ncols++;
             }
         }
-        if (max_res < 1e-3f && iter >= 6) break;
-
-        /* Append previous conjugate search directions P */
-        if (has_P) {
-            for (int k = 0; k < B; ++k) {
-                memcpy(tmp1, P_dir + (size_t)k * (size_t)N, (size_t)N * sizeof(float));
-                if (ncols < S && msdf_orthonormalize_col(V, N, ncols, tmp1)) {
-                    msdf_apply_K(nbr, deg, N, h, cfg->stiffness_blend,
-                                 V + (size_t)ncols * (size_t)N,
-                                 KV + (size_t)ncols * (size_t)N, tmp2);
-                    ncols++;
-                }
-            }
-        }
-
-        /* Rayleigh-Ritz: H = V^T (K V), size ncols x ncols */
-        for (int i = 0; i < ncols; ++i) {
-            const float *vi = V + (size_t)i * (size_t)N;
-            for (int j = i; j < ncols; ++j) {
-                float hij = msdf_dot(vi, KV + (size_t)j * (size_t)N, N);
-                H[i * ncols + j] = hij;
-                H[j * ncols + i] = hij;
-            }
-        }
-        msdf_jacobi_sym(H, Q, evals, ncols);
-
-        /* Compute new Ritz vectors X_next = V * Q[:, 0..B-1] and search directions P */
-        for (int k = 0; k < B; ++k) {
-            float *xn = X_next + (size_t)k * (size_t)N;
-            float *pd = P_dir  + (size_t)k * (size_t)N;
-            for (int i = 0; i < N; ++i) { xn[i] = 0.0f; pd[i] = 0.0f; }
-            for (int c = 0; c < ncols; ++c) {
-                float qck = Q[c * ncols + k];
-                if (fabsf(qck) < 1e-9f) continue;
-                const float *vc = V + (size_t)c * (size_t)N;
-                for (int i = 0; i < N; ++i) xn[i] += qck * vc[i];
-                if (c >= B) {
-                    for (int i = 0; i < N; ++i) pd[i] += qck * vc[i];
-                }
-            }
-            lam[k] = (evals[k] > 0.0f) ? evals[k] : 0.0f;
-        }
-        has_P = 1;
-
-        /* Re-orthonormalize X_next into V[0..B-1] and update KV[0..B-1] */
-        for (int k = 0; k < B; ++k) {
-            memcpy(tmp1, X_next + (size_t)k * (size_t)N, (size_t)N * sizeof(float));
-            msdf_orthonormalize_col(V, N, k, tmp1);
-            msdf_apply_K(nbr, deg, N, h, cfg->stiffness_blend,
-                         V + (size_t)k * (size_t)N,
-                         KV + (size_t)k * (size_t)N, tmp2);
-            lam[k] = msdf_dot(V + (size_t)k * (size_t)N, KV + (size_t)k * (size_t)N, N);
+    }
+    for (int i = 0; i < ncols; ++i) {
+        const float *vi = c->V + (size_t)i * (size_t)N;
+        for (int j = i; j < ncols; ++j) {
+            float hij = msdf_dot(vi, c->KV + (size_t)j * (size_t)N, N);
+            c->H[i * ncols + j] = hij;
+            c->H[j * ncols + i] = hij;
         }
     }
+    msdf_jacobi_sym(c->H, c->Q, c->evals, ncols);
+    for (int k = 0; k < B; ++k) {
+        float *xn = c->X_next + (size_t)k * (size_t)N;
+        float *pd = c->P_dir + (size_t)k * (size_t)N;
+        memset(xn, 0, (size_t)N * sizeof(float));
+        memset(pd, 0, (size_t)N * sizeof(float));
+        for (int col = 0; col < ncols; ++col) {
+            float qck = c->Q[col * ncols + k];
+            if (fabsf(qck) < 1e-9f) continue;
+            const float *vc = c->V + (size_t)col * (size_t)N;
+            for (int i = 0; i < N; ++i) xn[i] += qck * vc[i];
+            if (col >= B) {
+                for (int i = 0; i < N; ++i) pd[i] += qck * vc[i];
+            }
+        }
+    }
+    *has_P = 1;
+    for (int k = 0; k < B; ++k) {
+        memcpy(c->tmp1, c->X_next + (size_t)k * (size_t)N, (size_t)N * sizeof(float));
+        msdf_orthonormalize_col(c->V, N, k, c->tmp1);
+        msdf_apply_K(c->nbr, c->deg, N, c->h, c->blend,
+                     c->V + (size_t)k * (size_t)N,
+                     c->KV + (size_t)k * (size_t)N, c->tmp2);
+        lam[k] = msdf_dot(c->V + (size_t)k * (size_t)N, c->KV + (size_t)k * (size_t)N, N);
+    }
+}
 
-    /* 4. Copy lowest M converged modes into persistent model (normalize peak amplitude = 1) */
-    out_model->num_cells = N;
-    out_model->num_modes = M;
-    out_model->grid_x = gx;
-    out_model->grid_y = gy;
-    out_model->grid_z = gz;
-    out_model->min_x = cfg->min_x;
-    out_model->min_y = cfg->min_y;
-    out_model->min_z = cfg->min_z;
-    out_model->dx = dx;
-    out_model->dy = dy;
-    out_model->dz = dz;
-    out_model->stiffness_blend = cfg->stiffness_blend;
-    out_model->cell_coords = cell_coords;
-    out_model->cell_pos = cell_pos;
-    out_model->modes = modes_out;
-
+static void msdf_finalize_modes(int N, int M, const float *V, const float *lam,
+                                float *eigenvalues, float *modes_out) {
     for (int k = 0; k < M; ++k) {
-        out_model->eigenvalues[k] = (lam[k] > 1e-6f) ? lam[k] : 1e-6f;
+        eigenvalues[k] = (lam[k] > 1e-6f) ? lam[k] : 1e-6f;
         const float *src = V + (size_t)k * (size_t)N;
         float *dst = modes_out + (size_t)k * (size_t)N;
         float max_abs = 1e-6f;
@@ -719,7 +628,6 @@ MSDF_API int msdf_build(const msdf_build_config *cfg,
             float a = fabsf(src[i]);
             if (a > max_abs) max_abs = a;
         }
-        /* Canonicalize sign so first large element is positive (smooth morph visuals) */
         float sign = 1.0f;
         for (int i = 0; i < N; ++i) {
             if (fabsf(src[i]) > 0.25f * max_abs) {
@@ -730,6 +638,99 @@ MSDF_API int msdf_build(const msdf_build_config *cfg,
         float scale = sign / max_abs;
         for (int i = 0; i < N; ++i) dst[i] = src[i] * scale;
     }
+}
+
+MSDF_API int msdf_build(const msdf_build_config *cfg,
+                        msdf_eval_fn sdf,
+                        void *user_ctx,
+                        void *model_buf,
+                        size_t model_buf_bytes,
+                        void *scratch_buf,
+                        size_t scratch_buf_bytes,
+                        msdf_model *out_model) {
+    if (out_model) memset(out_model, 0, sizeof(*out_model));
+    if (!cfg || !sdf || !model_buf || !scratch_buf || !out_model) return 0;
+    int gx = cfg->grid_x, gy = cfg->grid_y, gz = cfg->grid_z;
+    if (gx < 2 || gy < 2 || gz < 1) return 0;
+    int M = cfg->num_modes < 1 ? 1 : (cfg->num_modes > MSDF_MAX_MODES ? MSDF_MAX_MODES : cfg->num_modes);
+    int max_iters = (cfg->max_iters > 0) ? cfg->max_iters : 40;
+
+    float dx = (cfg->max_x - cfg->min_x) / (float)gx;
+    float dy = (cfg->max_y - cfg->min_y) / (float)gy;
+    float dz = (gz > 1) ? ((cfg->max_z - cfg->min_z) / (float)gz) : dx;
+    float h = (gz > 1) ? ((dx + dy + dz) / 3.0f) : (0.5f * (dx + dy));
+    if (h <= 1e-7f) return 0;
+
+    int total_voxels = gx * gy * gz;
+    msdf_arena sa = { (uint8_t *)scratch_buf, scratch_buf_bytes, 0 };
+    int16_t *voxel_to_cell = (int16_t *)msdf_arena_alloc(&sa, (size_t)total_voxels * sizeof(int16_t));
+    int32_t *bfs_q         = (int32_t *)msdf_arena_alloc(&sa, (size_t)total_voxels * sizeof(int32_t));
+    uint8_t *mask          = (uint8_t *)msdf_arena_alloc(&sa, (size_t)total_voxels * sizeof(uint8_t));
+    if (!voxel_to_cell || !bfs_q || !mask) return 0;
+
+    msdf_voxelize(cfg, sdf, user_ctx, dx, dy, dz, mask, voxel_to_cell);
+    int N = msdf_extract_largest_cc(gx, gy, gz, mask, bfs_q);
+    if (N < 4 || N > MSDF_MAX_CELLS) return 0;
+    if (M > N - 2) M = N - 2;
+    if (M < 1) return 0;
+
+    msdf_arena ma = { (uint8_t *)model_buf, model_buf_bytes, 0 };
+    int16_t *cell_coords = (int16_t *)msdf_arena_alloc(&ma, (size_t)N * 3u * sizeof(int16_t));
+    float   *cell_pos    = (float   *)msdf_arena_alloc(&ma, (size_t)N * 3u * sizeof(float));
+    float   *modes_out   = (float   *)msdf_arena_alloc(&ma, (size_t)N * (size_t)M * sizeof(float));
+    int16_t *nbr         = (int16_t *)msdf_arena_alloc(&sa, (size_t)N * 6u * sizeof(int16_t));
+    uint8_t *deg         = (uint8_t *)msdf_arena_alloc(&sa, (size_t)N * sizeof(uint8_t));
+    if (!cell_coords || !cell_pos || !modes_out || !nbr || !deg) return 0;
+
+    msdf_compact_and_link(cfg, dx, dy, dz, mask, voxel_to_cell, cell_coords, cell_pos, nbr, deg, N);
+
+    int B = M + 2;
+    if (B > MSDF_MAX_MODES + 2) B = MSDF_MAX_MODES + 2;
+    if (B > N - 1) B = N - 1;
+    int S = 3 * B;
+
+    msdf_lobpcg_ctx ctx;
+    ctx.nbr = nbr; ctx.deg = deg; ctx.N = N; ctx.S = S;
+    ctx.max_iters = max_iters; ctx.h = h; ctx.blend = cfg->stiffness_blend;
+    ctx.V      = (float *)msdf_arena_alloc(&sa, (size_t)N * (size_t)S * sizeof(float));
+    ctx.KV     = (float *)msdf_arena_alloc(&sa, (size_t)N * (size_t)S * sizeof(float));
+    ctx.X_next = (float *)msdf_arena_alloc(&sa, (size_t)N * (size_t)B * sizeof(float));
+    ctx.P_dir  = (float *)msdf_arena_alloc(&sa, (size_t)N * (size_t)B * sizeof(float));
+    ctx.tmp1   = (float *)msdf_arena_alloc(&sa, (size_t)N * sizeof(float));
+    ctx.tmp2   = (float *)msdf_arena_alloc(&sa, (size_t)N * sizeof(float));
+    ctx.H      = (float *)msdf_arena_alloc(&sa, (size_t)S * (size_t)S * sizeof(float));
+    ctx.Q      = (float *)msdf_arena_alloc(&sa, (size_t)S * (size_t)S * sizeof(float));
+    ctx.evals  = (float *)msdf_arena_alloc(&sa, (size_t)S * sizeof(float));
+    if (!ctx.V || !ctx.KV || !ctx.X_next || !ctx.P_dir || !ctx.tmp1 || !ctx.tmp2 || !ctx.H || !ctx.Q || !ctx.evals) {
+        return 0;
+    }
+
+    ctx.B = msdf_init_basis(N, B, gz, cell_pos, ctx.V, ctx.tmp1);
+    if (M > ctx.B) M = ctx.B;
+    ctx.M = M;
+
+    float lam[MSDF_MAX_MODES + 4];
+    memset(lam, 0, sizeof(lam));
+    for (int k = 0; k < ctx.B; ++k) {
+        msdf_apply_K(nbr, deg, N, h, cfg->stiffness_blend,
+                     ctx.V + (size_t)k * (size_t)N, ctx.KV + (size_t)k * (size_t)N, ctx.tmp2);
+        lam[k] = msdf_dot(ctx.V + (size_t)k * (size_t)N, ctx.KV + (size_t)k * (size_t)N, N);
+    }
+
+    int has_P = 0;
+    for (int iter = 0; iter < max_iters; ++iter) {
+        float max_res = 0.0f;
+        msdf_lobpcg_step(&ctx, lam, &has_P, iter, &max_res);
+        if (max_res < 1e-3f && iter >= 6) break;
+    }
+
+    out_model->num_cells = N; out_model->num_modes = M;
+    out_model->grid_x = gx; out_model->grid_y = gy; out_model->grid_z = gz;
+    out_model->min_x = cfg->min_x; out_model->min_y = cfg->min_y; out_model->min_z = cfg->min_z;
+    out_model->dx = dx; out_model->dy = dy; out_model->dz = dz;
+    out_model->stiffness_blend = cfg->stiffness_blend;
+    out_model->cell_coords = cell_coords; out_model->cell_pos = cell_pos; out_model->modes = modes_out;
+    msdf_finalize_modes(N, M, ctx.V, lam, out_model->eigenvalues, modes_out);
     return 1;
 }
 
