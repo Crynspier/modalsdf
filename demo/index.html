@@ -9,9 +9,10 @@
 <body>
   <header class="bench-header">
     <div class="unit-id">
+      <button type="button" id="btn-toggle-rack" class="rail-toggle" aria-expanded="true" aria-controls="control-rack" title="Toggle control rack (H)">Controls</button>
       <span class="led-power" aria-hidden="true"></span>
       <h1>ModalSDF</h1>
-      <span class="unit-sub">Implicit SDF &rarr; Matrix-Free LOBPCG &rarr; AudioWorklet</span>
+      <span class="unit-sub">SDF &rarr; LOBPCG &rarr; AudioWorklet</span>
     </div>
     <div class="meter-strip" role="status" aria-live="polite">
       <span class="lcd" id="wasm-badge">WASM --</span>
@@ -21,8 +22,8 @@
     </div>
   </header>
 
-  <main class="bench-grid">
-    <aside class="rack" aria-label="Geometry and material controls">
+  <main class="bench-grid" id="bench-grid">
+    <aside class="rack" id="control-rack" aria-label="Geometry and material controls">
       <fieldset class="module">
         <legend>01 / Geometry Morph</legend>
 

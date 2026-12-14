@@ -734,6 +734,16 @@ canvas.addEventListener(
   { passive: false },
 );
 
+const benchGrid = document.getElementById("bench-grid");
+const btnToggleRack = document.getElementById("btn-toggle-rack");
+function toggleRack() {
+  const collapsed = benchGrid.classList.toggle("is-collapsed");
+  btnToggleRack.setAttribute("aria-expanded", String(!collapsed));
+  btnToggleRack.textContent = collapsed ? "Show Rack" : "Controls";
+  resize();
+}
+btnToggleRack.addEventListener("click", toggleRack);
+
 window.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
   if (e.code === "Space") {
@@ -743,6 +753,8 @@ window.addEventListener("keydown", (e) => {
     selectMode(viewMode - 1);
   } else if (e.key === "]") {
     selectMode(viewMode + 1);
+  } else if (e.key === "h" || e.key === "H") {
+    toggleRack();
   }
 });
 
